@@ -1,0 +1,69 @@
+name: Contribution EventEmitter validation
+on:
+  push:
+    branches: [codex/validate-testing-event-emitter]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install isolated validation dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/emitter-check"
+          cd "$RUNNER_TEMP/emitter-check"
+          npm install --ignore-scripts --no-audit --no-fund @temporalio/testing@1.28.0 typescript@5.7.3 @types/node@20 ava@5.3.1 oxfmt@0.73.0
+      - name: Compile the submitted regression test and confirm baseline failure
+        run: |
+          cd "$RUNNER_TEMP/emitter-check"
+          mkdir regression-source baseline-package patched-package patched-source
+          cp "$GITHUB_WORKSPACE/packages/test-e2e/src/test-testing-event-emitter.ts" "$GITHUB_WORKSPACE/packages/test-e2e/src/helpers.ts" regression-source/
+          node node_modules/typescript/bin/tsc --strict --esModuleInterop --skipLibCheck --target es2022 --module node16 --outDir regression-lib regression-source/test-testing-event-emitter.ts
+          npm pack ./node_modules/@temporalio/testing --pack-destination baseline-package --silent
+          export TEMPORAL_E2E_SDK_VERSION="file:$PWD/baseline-package/temporalio-testing-1.28.0.tgz"
+          set +e
+          node node_modules/ava/entrypoints/cli.mjs regression-lib/test-testing-event-emitter.js --timeout=5m > baseline.log 2>&1
+          result=$?
+          set -e
+          cat baseline.log
+          test "$result" -ne 0
+          grep -q 'TS2740' baseline.log
+      - name: Build the changed module and run the regression against its package
+        run: |
+          cd "$RUNNER_TEMP/emitter-check"
+          cp "$GITHUB_WORKSPACE/packages/testing/src/mocking-activity-environment.ts" patched-source/
+          node node_modules/typescript/bin/tsc --strict --declaration --esModuleInterop --skipLibCheck --target es2022 --module node16 --outDir patched-output patched-source/mocking-activity-environment.ts
+          cp patched-output/mocking-activity-environment.js patched-output/mocking-activity-environment.d.ts node_modules/@temporalio/testing/lib/
+          cp patched-source/mocking-activity-environment.ts node_modules/@temporalio/testing/src/
+          npm pack ./node_modules/@temporalio/testing --pack-destination patched-package --silent
+          export TEMPORAL_E2E_SDK_VERSION="file:$PWD/patched-package/temporalio-testing-1.28.0.tgz"
+          node node_modules/ava/entrypoints/cli.mjs regression-lib/test-testing-event-emitter.js --timeout=5m
+      - name: Check runtime behavior and formatting
+        run: |
+          cd "$RUNNER_TEMP/emitter-check"
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const { EventEmitter } = require('node:events');
+          const { MockActivityEnvironment } = require('@temporalio/testing');
+          const { heartbeat } = require('@temporalio/activity');
+          (async () => {
+            const env = new MockActivityEnvironment();
+            assert.ok(env instanceof EventEmitter);
+            const seen = [];
+            env.on('heartbeat', value => seen.push(value));
+            assert.equal(await env.run(async value => { heartbeat(value); return value + 1; }, 41), 42);
+            assert.deepEqual(seen, [41]);
+            console.log('PASS EventEmitter identity, activity result, heartbeat');
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/emitter-check/node_modules/.bin/oxfmt" --check packages/testing/src/mocking-activity-environment.ts packages/test-e2e/src/test-testing-event-emitter.ts
+          git diff --check
